@@ -14,6 +14,8 @@ jobs:
   ci:
     runs-on: ubuntu-24.04
     environment: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'production' || '' }}
+    outputs:
+      artifact_name: ${{ steps.artifact.outputs.name }}
     steps:
       - name: Check out source
         uses: actions/checkout@v7
@@ -65,11 +67,16 @@ jobs:
           cp -a public package.json package-lock.json next.config.ts ecosystem.config.cjs "$release_dir/"
           test -f "$release_dir/.next/BUILD_ID"
 
+      - name: Name production artifact
+        id: artifact
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: echo "name=biobox-frontend-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+
       - name: Upload production release
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: actions/upload-artifact@v7
         with:
-          name: biobox-frontend-${{ github.sha }}-${{ github.run_id }}
+          name: ${{ steps.artifact.outputs.name }}
           path: ${{ runner.temp }}/frontend-release
           include-hidden-files: true
           if-no-files-found: error
@@ -86,7 +93,7 @@ jobs:
     permissions:
       contents: read
     env:
-      RELEASE_ID: ${{ github.sha }}-${{ github.run_id }}
+      RELEASE_ID: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
       RELEASE_ROOT: /var/www/frontend/biobox-releases
       CURRENT_LINK: /var/www/frontend/biobox-releases/current
 
@@ -101,7 +108,7 @@ jobs:
       - name: Download production release
         uses: actions/download-artifact@v8
         with:
-          name: biobox-frontend-${{ github.sha }}-${{ github.run_id }}
+          name: ${{ needs.ci.outputs.artifact_name }}
           path: ${{ runner.temp }}/frontend-release
 
       - name: Configure SSH

@@ -96,13 +96,15 @@ To reduce traffic on the slow link, rsync compares checksums and copies matching
 files from the current release on the server (`--copy-dest`), without hardlinks.
 New or changed assets still travel over the link and must fit the ten-minute
 transfer limit. It does not carry files that are absent from the new artifact.
-Each unique `<sha>-<run_id>` release receives
+Each unique `<sha>-<run_id>-<run_attempt>` release receives
 `npm ci --include=dev --no-audit --no-fund`
 on the server and an absolute symlink to the shared `.env`. `current` is
 switched using a temporary symlink and `mv -Tf`. Only `BIOBOX - Next` is
 reloaded; Nginx and the backend are unchanged. Releases are not automatically
-pruned and `rsync --delete` is not used. Rerunning the same GitHub run cannot
-reuse its existing immutable release directory; start a new run instead.
+pruned and `rsync --delete` is not used. Rerunning the workflow creates a new
+release directory for each attempt, even without a new commit. If only the
+deploy job is rerun, it downloads the artifact produced by its successful CI
+job; that artifact must still be retained (two days).
 
 The public HTTPS root must return HTTP 200 after redirects. A failed switch,
 reload, or health check attempts to restore the previous release and reload the
