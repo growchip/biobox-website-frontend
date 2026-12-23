@@ -132,9 +132,10 @@ export default function InnovatingHealthcare() {
 
                   {/* Button */}
                   <Button
-                    children={button?.[0]?.name}
                     onClick={() => router.push(`${button?.[0]?.value}`)}
-                  />
+                  >
+                    {button?.[0]?.name}
+                  </Button>
                 </div>
 
                 <div className="flex justify-end">

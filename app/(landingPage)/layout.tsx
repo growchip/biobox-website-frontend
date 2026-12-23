@@ -37,7 +37,7 @@ const heroBannerData = {
   },
 };
 
-export default function layout({ children }: { children: ReactNode }) {
+export default function Layout({ children }: { children: ReactNode }) {
   const { bannerLoading, heroSectionInfo, fetchHeroSection } =
     useLandingPageContext();
 

@@ -94,9 +94,10 @@ export default function PcdOppurnity() {
                 </div>
                 <div className="mt-16">
                   <Button
-                    children={button?.[0]?.name}
                     onClick={() => router.push(button?.[0]?.value)}
-                  />
+                  >
+                    {button?.[0]?.name}
+                  </Button>
                 </div>
               </div>
               <div className="flex justify-center flex-col items-center">

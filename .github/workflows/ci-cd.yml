@@ -1,0 +1,246 @@
+name: CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    environment: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'production' || '' }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Validate required build configuration
+        env:
+          NEXT_PUBLIC_API_URL: ${{ vars.PROD_SERVER_API_URL }}
+          NEXT_PUBLIC_IMAGE_URL: ${{ vars.PROD_SERVER_IMAGE_URL }}
+          NEXT_PUBLIC_IMAGE_PATH: ${{ vars.PROD_SERVER_IMAGE_PATH }}
+        run: |
+          set -euo pipefail
+          for name in NEXT_PUBLIC_API_URL NEXT_PUBLIC_IMAGE_URL NEXT_PUBLIC_IMAGE_PATH; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Missing the GitHub variable for $name; see DEPLOYMENT.md."
+              exit 1
+            fi
+          done
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build
+        env:
+          NEXT_PUBLIC_API_URL: ${{ vars.PROD_SERVER_API_URL }}
+          NEXT_PUBLIC_IMAGE_URL: ${{ vars.PROD_SERVER_IMAGE_URL }}
+          NEXT_PUBLIC_IMAGE_PATH: ${{ vars.PROD_SERVER_IMAGE_PATH }}
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: npm run build
+
+      - name: Type check
+        run: npx tsc --noEmit
+
+      - name: Assemble production release
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          release_dir="$RUNNER_TEMP/frontend-release"
+          mkdir -p "$release_dir/.next"
+          rsync -a --exclude=/cache/ .next/ "$release_dir/.next/"
+          cp -a public package.json package-lock.json next.config.ts ecosystem.config.cjs "$release_dir/"
+          test -f "$release_dir/.next/BUILD_ID"
+
+      - name: Upload production release
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: biobox-frontend-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/frontend-release
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 2
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: ci
+    runs-on: ubuntu-24.04
+    environment: production
+    concurrency:
+      group: biobox-frontend-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    env:
+      RELEASE_ID: ${{ github.sha }}-${{ github.run_id }}
+      RELEASE_ROOT: /var/www/frontend/biobox-releases
+      CURRENT_LINK: /var/www/frontend/biobox-releases/current
+
+    steps:
+      - name: Validate frontend health URL
+        env:
+          PROD_FRONTEND_HEALTH_URL: ${{ vars.PROD_FRONTEND_HEALTH_URL }}
+        run: |
+          set -euo pipefail
+          node -e 'try { const u = new URL(process.env.PROD_FRONTEND_HEALTH_URL); if (u.protocol !== "https:" || u.pathname !== "/" || u.search || u.hash || u.username || u.password) throw Error(); } catch { console.error("::error::Set PROD_FRONTEND_HEALTH_URL to the production HTTPS root URL."); process.exit(1); }'
+
+      - name: Download production release
+        uses: actions/download-artifact@v8
+        with:
+          name: biobox-frontend-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/frontend-release
+
+      - name: Configure SSH
+        env:
+          PROD_SSH_HOST: ${{ vars.PROD_SSH_HOST }}
+          PROD_SSH_USER: ${{ vars.PROD_SSH_USER }}
+          PROD_SSH_PASSWORD: ${{ secrets.PROD_SSH_PASSWORD }}
+          PROD_SSH_KNOWN_HOSTS: ${{ secrets.PROD_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in PROD_SSH_HOST PROD_SSH_USER PROD_SSH_PASSWORD PROD_SSH_KNOWN_HOSTS; do
+            [[ -n "${!name}" ]] || missing+=("$name")
+          done
+          if (( ${#missing[@]} )); then
+            echo "::error::Missing production variables/secrets: ${missing[*]}"
+            exit 1
+          fi
+          if [[ ! "$PROD_SSH_HOST" =~ ^[a-zA-Z0-9.-]+$ || ! "$PROD_SSH_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]; then
+            echo "::error::Invalid PROD_SSH_HOST or PROD_SSH_USER."
+            exit 1
+          fi
+          install -m 700 -d "$HOME/.ssh"
+          umask 077
+          printf '%s' "$PROD_SSH_PASSWORD" > "$HOME/.ssh/deploy_password"
+          printf '#!/bin/sh\ncat "%s"\n' "$HOME/.ssh/deploy_password" > "$HOME/.ssh/askpass.sh"
+          chmod 700 "$HOME/.ssh/askpass.sh"
+          echo "SSH_ASKPASS=$HOME/.ssh/askpass.sh" >> "$GITHUB_ENV"
+          echo "SSH_ASKPASS_REQUIRE=force" >> "$GITHUB_ENV"
+          export SSH_ASKPASS="$HOME/.ssh/askpass.sh" SSH_ASKPASS_REQUIRE=force
+          printf '%s\n' "$PROD_SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          cat > "$HOME/.ssh/config" <<EOF
+          Host production
+            HostName $PROD_SSH_HOST
+            User $PROD_SSH_USER
+            PreferredAuthentications password
+            PubkeyAuthentication no
+            NumberOfPasswordPrompts 1
+            StrictHostKeyChecking yes
+            UserKnownHostsFile $HOME/.ssh/known_hosts
+            ServerAliveInterval 30
+            ServerAliveCountMax 6
+          EOF
+          chmod 600 "$HOME/.ssh/config" "$HOME/.ssh/deploy_password" "$HOME/.ssh/known_hosts"
+          ssh production 'bash -lc true'
+
+      - name: Stage immutable release
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          ssh production "bash -lc 'test -L \"$CURRENT_LINK\" && test -d \"$CURRENT_LINK\" && mkdir \"$RELEASE_ROOT/$RELEASE_ID\"'"
+          rsync -az --checksum --no-times --no-owner --no-group \
+            --copy-dest="$CURRENT_LINK" -e ssh \
+            "$RUNNER_TEMP/frontend-release/" "production:$RELEASE_ROOT/$RELEASE_ID/"
+
+      - name: Install locked dependencies on the server
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          ssh production "bash -lc 'cd \"$RELEASE_ROOT/$RELEASE_ID\" && npm ci --include=dev --no-audit --no-fund'"
+
+      - name: Link persistent environment and verify server runtime
+        run: |
+          set -euo pipefail
+          ssh production "bash -lc 'bash -s -- \"$RELEASE_ID\"'" <<'REMOTE'
+          set -euo pipefail
+          release="/var/www/frontend/biobox-releases/$1"
+          shared="/var/www/frontend/biobox-shared/.env"
+          current="/var/www/frontend/biobox-releases/current"
+          test -d "$release"
+          test -L "$current" && test -d "$current"
+          test -L /var/www/frontend/biobox && test -d /var/www/frontend/biobox
+          test "$(readlink -f /var/www/frontend/biobox)" = "$(readlink -f "$current")"
+          test -f "$shared"
+          test ! -e "$release/.env" && test ! -L "$release/.env"
+          ln -s "$shared" "$release/.env"
+          test -e "$release/.env"
+          node -e 'const [major, minor] = process.versions.node.split(".").map(Number); if (major < 20 || (major === 20 && minor < 9)) { console.error("Node.js 20.9 or newer is required"); process.exit(1); }'
+          npm --version
+          command -v pm2
+          REMOTE
+
+      - name: Remember active release and switch
+        id: switch
+        run: |
+          set -euo pipefail
+          previous="$(ssh production "bash -lc 'readlink -f \"$CURRENT_LINK\"'")"
+          if [[ -z "$previous" || "$previous" != "$RELEASE_ROOT/"* ]]; then
+            echo "::error::No valid previous frontend release is available for rollback."
+            exit 1
+          fi
+          printf 'previous=%s\nchanged=true\n' "$previous" >> "$GITHUB_OUTPUT"
+          ssh production "bash -lc 'ln -s \"$RELEASE_ROOT/$RELEASE_ID\" \"$RELEASE_ROOT/.current-$RELEASE_ID\" && mv -Tf \"$RELEASE_ROOT/.current-$RELEASE_ID\" \"$CURRENT_LINK\"'"
+
+      - name: Reload only the frontend PM2 process
+        run: |
+          set -euo pipefail
+          ssh production "bash -lc 'bash -s -- \"$RELEASE_ID\"'" <<'REMOTE'
+          set -euo pipefail
+          cd /var/www/frontend/biobox
+          if pm2 describe "BIOBOX - Next" >/dev/null 2>&1; then
+            pm2 reload "BIOBOX - Next" --update-env
+          else
+            pm2 start "/var/www/frontend/biobox-releases/$1/ecosystem.config.cjs" --only "BIOBOX - Next" --update-env
+          fi
+          pm2 save
+          REMOTE
+
+      - name: Check production frontend
+        env:
+          PROD_FRONTEND_HEALTH_URL: ${{ vars.PROD_FRONTEND_HEALTH_URL }}
+        run: |
+          set -euo pipefail
+          for attempt in {1..7}; do
+            status="$(curl --silent --show-error --location --proto '=https' --proto-redir '=https' --output /dev/null --write-out '%{http_code}' --max-time 15 "$PROD_FRONTEND_HEALTH_URL")" || status=000
+            if [[ "$status" == 200 ]]; then
+              exit 0
+            fi
+            echo "Health check attempt $attempt failed (HTTP $status)."
+            if (( attempt < 7 )); then sleep 5; fi
+          done
+          echo "::error::Biobox HTTPS health check failed."
+          exit 1
+
+      - name: Roll back frontend release after failure
+        if: failure() && steps.switch.outputs.changed == 'true'
+        env:
+          PREVIOUS_RELEASE: ${{ steps.switch.outputs.previous }}
+        run: |
+          set -euo pipefail
+          ssh production "bash -lc 'ln -s \"$PREVIOUS_RELEASE\" \"$RELEASE_ROOT/.rollback-$RELEASE_ID\" && mv -Tf \"$RELEASE_ROOT/.rollback-$RELEASE_ID\" \"$CURRENT_LINK\"'"
+          ssh production "bash -lc 'bash -s -- \"$RELEASE_ID\"'" <<'REMOTE'
+          set -euo pipefail
+          cd /var/www/frontend/biobox
+          if pm2 describe "BIOBOX - Next" >/dev/null 2>&1; then
+            pm2 reload "BIOBOX - Next" --update-env
+          else
+            pm2 start "/var/www/frontend/biobox-releases/$1/ecosystem.config.cjs" --only "BIOBOX - Next" --update-env
+          fi
+          pm2 save
+          REMOTE
+          echo "::error::Biobox was rolled back to the previous release; inspect its PM2 logs and health."

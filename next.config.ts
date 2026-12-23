@@ -7,6 +7,11 @@ const nextConfig = {
         hostname: "biobox.whdev.in",
         pathname: "/storage/**",
       },
+      {
+        protocol: "https",
+        hostname: "bioboxpharma.com",
+        pathname: "/storage/**",
+      },
     ],
     unoptimized: true,
   },

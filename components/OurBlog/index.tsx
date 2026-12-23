@@ -36,9 +36,10 @@ export default function OurBlogs() {
               <div>
                 <div className="flex lg:justify-end lg:mt-14">
                   <Button
-                    children={"view All Blogs"}
                     onClick={() => router.push("/blogs")}
-                  />
+                  >
+                    view All Blogs
+                  </Button>
                 </div>
               </div>
             </div>
